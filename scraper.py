@@ -2,8 +2,17 @@ import asyncio
 from playwright.async_api import async_playwright, Playwright, Page
 import os
 import json
+import time
 
-def generate_html_report(data):
+# --- Configuration ---
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+JSON_OUTPUT_PATH = os.path.join(SCRIPT_DIR, "scraped_data.json")
+HTML_REPORT_PATH = os.path.join(SCRIPT_DIR, "report.html")
+START_ORDER_ID = 25427
+END_ORDER_ID = 999
+LOGIN_URL = "https://himalayansolution.com/my-account/"
+
+def generate_html_report(data, output_path):
     """
     Generates a nicely formatted HTML report from the scraped data.
     """
@@ -43,21 +52,18 @@ def generate_html_report(data):
     </html>
     """
 
-    with open("report.html", "w", encoding="utf-8") as f:
+    with open(output_path, "w", encoding="utf-8") as f:
         f.write(html)
-    print("HTML report generated: report.html")
+    print(f"HTML report generated: {output_path}")
 
 async def login(page: Page, username, password) -> bool:
     """
     Logs into the website and handles the CAPTCHA prompt.
-    Returns True on success, False on failure.
     """
-    print("Navigating to the login page...")
-    await page.goto("https://himalayansolution.com/my-account/")
+    print(f"Navigating to login page: {LOGIN_URL}")
+    await page.goto(LOGIN_URL)
     await page.wait_for_load_state('networkidle')
 
-    # There are two login forms on the page, one in a modal.
-    # We need to target the one in the main content area.
     login_form_selector = 'div.featured-box form[action="https://himalayansolution.com/public/login"]'
     login_form = page.locator(login_form_selector)
 
@@ -66,70 +72,83 @@ async def login(page: Page, username, password) -> bool:
     await login_form.locator('input[name="password"]').fill(password)
 
     print("Please solve the CAPTCHA in the browser window.")
-    # The checkbox to enable the submit button.
     captcha_checkbox = login_form.locator('label:has-text("Check If You Are A Human")')
     if await captcha_checkbox.is_visible():
         await captcha_checkbox.click()
 
-    print("Waiting for you to solve the CAPTCHA...")
-    print("The script will continue automatically after the login button is enabled.")
-
+    print("Waiting for you to solve the CAPTCHA... (5-minute timeout)")
     login_button = login_form.locator('input[type="submit"]')
 
-    import time
     start_time = time.time()
     while not await login_button.is_enabled():
-        if time.time() - start_time > 300: # 5 minute timeout
+        if time.time() - start_time > 300:
             raise Exception("Timeout waiting for login button to be enabled.")
-        await page.wait_for_timeout(1000) # wait 1 second
+        await page.wait_for_timeout(1000)
 
     print("CAPTCHA solved, attempting to log in...")
     await login_button.click()
 
+    # After clicking, wait for the login form to disappear as a sign of success
     try:
-        # After login, the user is redirected to the /my-account page.
-        # If the URL is still the same, but the form is gone, it's a success.
-        await page.wait_for_url("https://himalayansolution.com/public/my-account", timeout=30000)
+        await login_form.wait_for(state='hidden', timeout=30000)
         print("Login successful!")
         return True
     except Exception:
-        # Check for a welcome message or a logout button as a sign of success
-        if await page.locator("text=Welcome,").is_visible() or await page.locator("text=Logout").is_visible():
-             print("Login seems successful, continuing...")
-             return True
-        else:
-            print("Login failed. Please check your credentials and the CAPTCHA.")
-            return False
+        print("Login failed. The login form is still visible.")
+        return False
 
+def get_existing_data(json_path):
+    """Loads existing data from the JSON file if it exists."""
+    if not os.path.exists(json_path):
+        return [], set()
 
-async def scrape_orders(page: Page, start_order: int, end_order: int) -> list:
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            existing_ids = {item['order_id'] for item in data}
+            return data, existing_ids
+    except (json.JSONDecodeError, FileNotFoundError):
+        return [], set()
+
+async def scrape_orders(page: Page, json_output_path: str):
     """
-    Iterates through order pages and scrapes the required data.
+    Iterates through order pages, scrapes data, and saves it in real-time.
     """
-    scraped_data = []
-    for order_id in range(start_order, end_order - 1, -1):
+    scraped_data, existing_ids = get_existing_data(json_output_path)
+    print(f"Found {len(existing_ids)} existing orders. Resuming scrape.")
+
+    for order_id in range(START_ORDER_ID, END_ORDER_ID - 1, -1):
+        if order_id in existing_ids:
+            print(f"Skipping already scraped order {order_id}")
+            continue
+
         url = f"https://himalayansolution.com/my-account/order/view/{order_id}"
         print(f"Scraping order {order_id} from {url}")
+
+        order_info = {"order_id": order_id}
         try:
             await page.goto(url, wait_until="domcontentloaded")
-
             data_div = page.locator('div.col-md-9.col-md-push-3.my-account')
             await data_div.wait_for(timeout=10000)
 
             page_content = await data_div.inner_text()
             if "Order not found" in page_content or "You have not placed any orders" in page_content:
-                 print(f"Order {order_id} not found or not accessible.")
-                 continue
+                print(f"Order {order_id} not found or not accessible.")
+                continue
 
-            html_content = await data_div.inner_html()
-            scraped_data.append({"order_id": order_id, "html_content": html_content})
+            order_info["html_content"] = await data_div.inner_html()
             print(f"Successfully scraped order {order_id}")
 
         except Exception as e:
             print(f"Could not scrape order {order_id}. Error: {e}")
-            scraped_data.append({"order_id": order_id, "html_content": "Error: Could not scrape this page."})
+            order_info["html_content"] = "Error: Could not scrape this page."
 
-    return scraped_data
+        scraped_data.append(order_info)
+
+        # --- Real-time JSON update ---
+        with open(json_output_path, "w", encoding="utf-8") as f:
+            json.dump(scraped_data, f, indent=4)
+        print(f"Updated {json_output_path} with order {order_id}")
 
 async def run(playwright: Playwright):
     """
@@ -146,21 +165,21 @@ async def run(playwright: Playwright):
     context = await browser.new_context()
     page = await context.new_page()
 
-    scraped_data = []
     try:
         if await login(page, username, password):
-            scraped_data = await scrape_orders(page, start_order=25427, end_order=999)
+            await scrape_orders(page, JSON_OUTPUT_PATH)
         else:
             print("Scraping process aborted due to login failure.")
 
     except Exception as e:
         print(f"An unexpected error occurred during the process: {e}")
     finally:
-        if scraped_data:
-            with open("scraped_data.json", "w", encoding="utf-8") as f:
-                json.dump(scraped_data, f, indent=4)
-            print("Scraped data saved to scraped_data.json")
-            generate_html_report(scraped_data)
+        print("Generating final HTML report...")
+        final_data, _ = get_existing_data(JSON_OUTPUT_PATH)
+        if final_data:
+            generate_html_report(final_data, HTML_REPORT_PATH)
+        else:
+            print("No data was scraped, skipping HTML report.")
 
         print("Closing browser.")
         await browser.close()

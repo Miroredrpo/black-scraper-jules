@@ -1,4 +1,5 @@
 # Environments
+# Environments
 .env
 .venv
 venv/
@@ -12,5 +13,6 @@ __pycache__/
 playwright-report/
 test-results/
 
-# Data
+# Data / Output
 *.json
+report.html
