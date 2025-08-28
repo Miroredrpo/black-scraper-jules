@@ -1,0 +1,16 @@
+# Environments
+.env
+.venv
+venv/
+__pycache__/
+
+# IDE / Editor specific
+.vscode/
+.idea/
+
+# Playwright
+playwright-report/
+test-results/
+
+# Data
+*.json
